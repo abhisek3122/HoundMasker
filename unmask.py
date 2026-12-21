@@ -204,14 +204,19 @@ class Unmasker:
                     return f"{sid}  ->  S-1-5-21-{original}{m.group(3)}"
             return None
 
-        # Domain-prefixed SID: <token>-S-1-...   (case-insensitive token match)
+        # Domain-prefixed SID: <token>-S-1-...   (case-insensitive token match).
+        # The prefix is the domain token, or a masked host: <computer>.<domain>
         m = re.match(r'^(.+?)-(S-1-[0-9].*)$', sid, re.IGNORECASE)
         if m:
-            token, body = m.group(1), m.group(2)
-            entry = self.reverse.get(token.lower())
+            prefix, body = m.group(1), m.group(2)
+            entry = self.reverse.get(prefix.lower())
             if entry:
                 original = entry[0]
                 return f"{sid}  ->  {original}-{body}"
+            labels   = prefix.split(".")
+            resolved = [self.reverse.get(label.lower(), (label,))[0] for label in labels]
+            if resolved != labels:
+                return f"{sid}  ->  {'.'.join(resolved)}-{body}"
         return None
 
     def _partial_matches(self, ql: str) -> list[str]:

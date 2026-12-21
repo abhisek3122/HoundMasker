@@ -22,7 +22,7 @@ who user47 really is.
 
 ## Supported data
  
-HoundMasker currently supports **on-prem Active Directory** BloodHound data only (SharpHound / bloodhound-python collections). **Azure / Entra ID (AzureAD) exports are not supported at the moment.**
+HoundMasker currently supports **on-prem Active Directory** BloodHound CE data only, collected with SharpHound CE, RustHound-CE or bloodhound-python. **Azure / Entra ID (AzureAD) exports are not supported at the moment.**
 
 ---
 
@@ -30,6 +30,14 @@ HoundMasker currently supports **on-prem Active Directory** BloodHound data only
 
 - Replaces domain names, usernames, computer names, custom group names, GPO
   names, OU names, CA names, SPNs, and distinguished names with opaque tokens.
+- Masks object references whatever form the collector emits them in — SID,
+  DN (RustHound-CE group members that are contacts), FQDN or bare name — in
+  `Members`, `ChildObjects`, `LocalGroups`, delegation and SPN targets, plus
+  local account names (`LocalNames`).
+- Runs a safety-net pass over every object once the field rules are done:
+  references, DN-shaped values and collector error messages are masked
+  wherever they are nested, so a field the rules do not know about cannot
+  leak a host or domain name.
 - Replaces the domain portion of every Windows SID with a random numeric triple,
   keeping the SID syntactically valid so BloodHound CE re-imports the data
   cleanly and all graph edges (group membership, ACLs, sessions) stay intact.
@@ -108,6 +116,10 @@ modified_files_27_06_26/
 
 - The **masked JSON files** are safe to share with an LLM/AI. Import them into a
   clean BloodHound CE instance for analysis, or feed them to your pipeline.
+- **The file names are kept as they were.** Collectors name files
+  `<timestamp>_<domain>_<type>.json`, so if yours do, rename them before
+  sharing — BloodHound CE only reads `meta.type`, the name does not matter.
+  Both the masker and the validator warn when a file name contains the domain.
 - **`mapping.json` is the sensitive key.** It reverses the masking. Keep it
   local. Never send it to the LLM, and never commit it (it is in `.gitignore`).
 
@@ -123,7 +135,8 @@ modified_files_27_06_26/
 - Custom group, OU, GPO, container, CA, and certificate-template names
 - Email addresses (masked, but the `user@domain` shape is kept)
 - Service Principal Names: the service class (e.g. `MSSQLSvc`) is kept, the host is masked
-- Distinguished Names: masked component by component
+- Distinguished Names: masked component by component, and every `DC=` label
+  collapses into the single domain token (`DC=corp,DC=example,DC=com` becomes one `DC=<token>`)
 - The domain portion of every SID (the A-B-C triple in `S-1-5-21-A-B-C-RID`) is swapped for a random numeric triple
 
 **Blanked (emptied completely, 39 fields)**
@@ -170,7 +183,7 @@ Runs eight checks and exits 0 (pass) or 1 (fail):
 
 | Check | Verifies |
 |---|---|
-| Leak check | No original domain, SID triple, username, computer, or CA name appears in the output (exempts safelisted/preserved names and SPN service classes) |
+| Leak check | No original domain, SID triple or name from any bucket appears in the output. Every file is scanned in full and reported on its own, so a leak in a late file is never hidden by leaks in an early one; file names are checked too (warning) |
 | SID validity | Every `S-1-5-21-...` SID is numerically valid (re-import safe) |
 | Cross-reference | All `Members` object IDs still resolve, no new dangling refs |
 | Structure | Object counts and membership counts match the original exactly |
