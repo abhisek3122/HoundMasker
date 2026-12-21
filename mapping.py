@@ -69,6 +69,8 @@ class MappingStore:
         self.path = mapping_path
         self._data: dict = {}
         self._dirty = False
+        # Reverse index of sid_triples (fake triple -> True), rebuilt lazily.
+        self._fake_triples: Optional[set] = None
 
     # ------------------------------------------------------------------
     # Initialisation helpers (called by main.py, not by the store itself)
@@ -83,6 +85,7 @@ class MappingStore:
         }
         for bucket in BUCKETS:
             self._data[bucket] = {}
+        self._fake_triples = None
         self._flush()
         print(f"[+] New mapping initialised  →  {self.path}")
         print(f"    Session prefix: {prefix}")
@@ -105,6 +108,7 @@ class MappingStore:
         for bucket in BUCKETS:
             if bucket not in self._data:
                 self._data[bucket] = {}   # forward-compat: add missing buckets
+        self._fake_triples = None
         print(f"[+] Loaded existing mapping  →  {self.path}")
         print(f"    Session prefix : {self._data['session_prefix']}")
         self._print_stats()
@@ -121,12 +125,35 @@ class MappingStore:
         """Look up an already-mapped value (case-insensitive key)."""
         return self._data[bucket].get(original.upper())
 
+    def is_masked(self, original: str) -> bool:
+        """
+        True if *original* already contains a token from this session, i.e. it
+        is masked output rather than raw collector data. The session prefix is
+        18 random letters, so a raw name never contains it by accident.
+        """
+        return self.prefix.lower() in original.lower()
+
+    def is_fake_triple(self, triple: str) -> bool:
+        """
+        True if *triple* is a fake (masked) A-B-C SID triple produced by this
+        mapping, as opposed to a real one that still has to be masked.
+        """
+        if self._fake_triples is None:
+            self._fake_triples = set(self._data.get("sid_triples", {}).values())
+        return triple in self._fake_triples
+
     def register(self, bucket: str, original: str, type_name: str) -> str:
         """
         Return the masked token for *original* in *bucket*.
         If not yet mapped, create a new token, persist, and return it.
         Keys are normalised to UPPERCASE before storage.
         """
+        if self.is_masked(original):
+            # Already-masked value (masking is idempotent): a token must never
+            # become a key, or re-running over masked output would mint a
+            # second token for every name and pollute the mapping.
+            return original
+
         key = original.upper()
         existing = self._data[bucket].get(key)
         if existing:
@@ -208,6 +235,10 @@ class MappingStore:
 
         Returns (domain_token, triple_token).
         """
+        if self.is_masked(domain):
+            # Already-masked domain name: nothing to register.
+            return domain, None
+
         domain_key = domain.upper()
         triple_key = triple.upper()
 
@@ -337,6 +368,7 @@ class MappingStore:
         with open(tmp, "w", encoding="utf-8") as fh:
             json.dump(self._data, fh, indent=2, ensure_ascii=False)
         tmp.replace(self.path)
+        self._fake_triples = None   # sid_triples may have grown
 
     def _print_stats(self) -> None:
         for bucket, count in self.summary().items():

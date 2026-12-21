@@ -33,12 +33,13 @@ Safety rules
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
 
 from mapping import MappingStore
-from masker import mask_object
+from masker import mask_object, sweep_file
 
 
 # ---------------------------------------------------------------------------
@@ -198,6 +199,38 @@ def process_file(input_path: Path, output_path: Path, store: MappingStore) -> di
 
 
 # ---------------------------------------------------------------------------
+# Output hygiene
+# ---------------------------------------------------------------------------
+
+def warn_filename_leaks(outdir: Path, store: MappingStore) -> None:
+    """
+    Collectors name their files <timestamp>_<domain>_<type>.json and the
+    masked copies keep that name, so the domain travels with the folder even
+    though the file *contents* are clean. BloodHound CE only reads meta.type,
+    so the names can simply be renamed before sharing.
+    """
+    domains = [d for d, _ in store.iter_bucket("domains")
+               if not d.startswith("__") and len(d) >= 4]
+    if not domains:
+        return
+    combined = re.compile(
+        r'(?<![A-Z0-9])(' + "|".join(re.escape(d) for d in domains) + r')(?![A-Z0-9])'
+    )
+    leaking = [
+        f.name for f in sorted(outdir.glob("*.json"))
+        if f.name != "mapping.json" and combined.search(f.name.upper().replace("-", "."))
+    ]
+    if leaking:
+        print("\n[!] Output file names still contain the original domain name:")
+        for name in leaking[:5]:
+            print(f"      {name}")
+        if len(leaking) > 5:
+            print(f"      ... and {len(leaking) - 5} more")
+        print("    Rename them before sharing; BloodHound CE import does not "
+              "depend on the file name.")
+
+
+# ---------------------------------------------------------------------------
 # Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -240,6 +273,15 @@ def main() -> None:
         result = process_file(input_path, output_path, store)
         stats.append(result)
 
+    # Safety-net pass over the finished output. Free text in an earlier file
+    # can mention a name that was only registered while a later file was being
+    # processed; the net is idempotent, so re-running it just fixes those.
+    print("\n[+] Safety-net pass over masked output")
+    for fpath_str in args.files:
+        fixed = sweep_file(outdir / Path(fpath_str).name, store)
+        if fixed:
+            print(f"    {Path(fpath_str).name}: {fixed} string(s) scrubbed")
+
     elapsed = time.monotonic() - t_start
 
     # Resolve leftover domain/triple placeholder entries in the mapping
@@ -265,6 +307,8 @@ def main() -> None:
     print(f"\n  Mapping file    : {mapping_path}")
     print(f"  Masked files in : {outdir.resolve()}")
     print("=" * 60)
+
+    warn_filename_leaks(outdir, store)
 
 
 if __name__ == "__main__":

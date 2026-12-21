@@ -28,11 +28,91 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Optional
 
 # Valid SID: S-1-<authority>-<sub-authorities...>  (all numeric after S-1-)
 _VALID_SID = re.compile(r'^S-1-[0-9]+(-[0-9]+)*$', re.IGNORECASE)
 # Domain-prefixed SID like <token>-S-1-5-32-544 (prefix is masked, suffix numeric)
 _DOMAIN_PREFIXED_SID = re.compile(r'-S-1-[0-9]+(-[0-9]+)*$', re.IGNORECASE)
+
+# A maximal run of the characters an org-specific name is made of (letters,
+# digits, dots, hyphens, underscores): account / host names, FQDNs, SID
+# triples, DN pieces. The underscore belongs to the word, so a name can never
+# match inside a flag such as REMOVE_INVALID_CERTIFICATE_..._PERSONAL_STORE.
+_RE_CHUNK = re.compile(r'[A-Z0-9._\-]+')
+_RE_TRIPLE = re.compile(r'^\d+-\d+-\d+$')
+# A GUID, braced or not: a GPO with no display name is registered under it.
+_RE_GUIDISH = re.compile(
+    r'^\{?[0-9A-F]{8}-?[0-9A-F]{4}-?[0-9A-F]{4}-?[0-9A-F]{4}-?[0-9A-F]{12}\}?$', re.IGNORECASE)
+_IS_WORD = re.compile(r'[A-Z0-9_]').match
+# A JSON string value containing a space: the only place a multi-word term
+# (an OU or group name) can occur.
+_RE_SPACED_VALUE = re.compile(r'"[^"]* [^"]*"')
+
+# The stretch of a value around a hit, up to the DN / reference delimiters.
+_RE_SEGMENT_BEFORE = re.compile(r'[^,="@\\]*$')
+_RE_SEGMENT_AFTER  = re.compile(r'[^,="@\\]*')
+# Keys holding vendor product text that masking keeps on purpose: an OS name
+# ("REDOS", "Windows Server Datacenter") can equal an account or OU name.
+_VENDOR_TEXT_KEYS: frozenset = frozenset({"OPERATINGSYSTEM"})
+_RE_JSON_KEY_BEFORE = re.compile(r'"([A-Z_]+)"\s*:\s*$')
+
+# BloodHound enum values that can legitimately equal an org name: an
+# ObjectType of "Local" is a collector value, not a leaked domain label, and
+# meta.type is a file-type name that may equal a container such as "Sites".
+SAFE_ENUM_VALUES: frozenset = frozenset({
+    "USER", "GROUP", "COMPUTER", "BASE", "DOMAIN", "CONTAINER", "OU", "GPO",
+    "CERTTEMPLATE", "ENTERPRISECA", "AIACA", "ROOTCA", "NTAUTHSTORE", "SITE",
+    "CONFIGURATION", "LOCAL", "LOCALGROUP", "GLOBAL", "UNIVERSAL",
+    "USERS", "GROUPS", "COMPUTERS", "GPOS", "OUS", "CONTAINERS", "DOMAINS",
+    "CERTTEMPLATES", "ENTERPRISECAS", "AIACAS", "ROOTCAS", "NTAUTHSTORES",
+    "ISSUANCEPOLICIES", "SITES", "SITESERVERS", "SITESUBNETS",
+})
+
+# How many leaked strings are listed per file in the report.
+MAX_SHOWN_PER_FILE = 10
+
+
+def _term_spans(chunk: str):
+    """
+    Yield (offset, text) for every part of *chunk* that starts at the chunk
+    start or right after a '.'/'-', and ends at the chunk end or right before
+    one — everything the word-boundary pattern (?<![A-Z0-9_])TERM(?![A-Z0-9_])
+    could match inside the chunk.
+    """
+    cuts = [-1] + [i for i, c in enumerate(chunk) if c in ".-"] + [len(chunk)]
+    for a in cuts:
+        for b in cuts:
+            if b - a > 4:            # span is at least 4 characters
+                yield a + 1, chunk[a + 1:b]
+
+
+def _inner_spans(chunk: str) -> list[tuple[int, str]]:
+    """
+    The parts of a chunk that can hold a term on their own: the labels of a
+    dotted name, or the triple inside a domain SID. Hyphenated words are left
+    whole — MSPKI-KEY-SECURITY-DESCRIPTOR is a schema string, not three names.
+    """
+    if "." in chunk:
+        return list(_term_spans(chunk))
+    if chunk.startswith("S-1-5-21-"):
+        parts = chunk.split("-")
+        if len(parts) >= 7:
+            return [(8, "-".join(parts[4:7]))]
+    return []
+
+
+def _locate(text: str, term: str) -> list[int]:
+    """Positions of *term* in *text* where it is not glued to another word character."""
+    positions = []
+    pos = text.find(term)
+    while pos != -1:
+        end = pos + len(term)
+        if not (_IS_WORD(text[pos - 1] if pos else "")
+                or _IS_WORD(text[end:end + 1])):
+            positions.append(pos)
+        pos = text.find(term, pos + 1)
+    return positions
 
 
 class Validator:
@@ -68,6 +148,129 @@ class Validator:
     # Check 1 — leak check
     # ------------------------------------------------------------------
 
+    def _leak_terms(self) -> tuple[set[str], set[str]]:
+        """
+        Original strings that must not survive anywhere: domain FQDNs and
+        NetBIOS short names, numeric SID triples, and the org-specific names
+        of every bucket (users, computers, groups, CAs, GPOs, OUs, cert
+        templates, containers).
+
+        Excluded, because masking preserves them on purpose: default AD
+        vocabulary (safelist + system CNs), mapping placeholders, and names
+        too short to identify anything.
+
+        Returns (all terms, domain terms). The domain terms alone are used for
+        file names, where a bucket name such as "Sites" would be a false
+        positive next to "_sites.json".
+        """
+        try:
+            from safelist import DEFAULT_GROUP_NAMES, TIER_ZERO_NAMED_ASSETS
+            from masker import SYSTEM_CNS
+            self._preserved = DEFAULT_GROUP_NAMES | TIER_ZERO_NAMED_ASSETS | SYSTEM_CNS
+        except ImportError:
+            self._preserved = frozenset()
+        preserved = self._preserved
+        # Never treat a masked token as an original string.
+        prefix = self.mapping.get("session_prefix", "").lower()
+
+        domain_terms: set[str] = set()
+
+        for original_domain in self.mapping.get("domains", {}):
+            # An empty key ("") matches at every position of every file.
+            if original_domain.startswith("__") or not original_domain.strip():
+                continue
+            domain_terms.add(original_domain)
+            short = original_domain.split(".")[0]
+            if len(short) > 3 and short not in preserved:
+                domain_terms.add(short)
+
+        for triple_key in self.mapping.get("sid_triples", {}):
+            if not triple_key.startswith("__"):
+                domain_terms.add(triple_key)
+
+        terms = set(domain_terms)
+        for bucket in ("users", "computers", "cas", "groups", "gpos", "ous",
+                       "certtemplates", "containers"):
+            for original_name in self.mapping.get(bucket, {}):
+                if (len(original_name) <= 4 or original_name.upper() in preserved
+                        or _RE_GUIDISH.match(original_name)):
+                    continue
+                terms.add(original_name)
+
+        if prefix:
+            terms     = {t for t in terms if prefix not in t.lower()}
+            domain_terms = {t for t in domain_terms if prefix not in t.lower()}
+        return terms, domain_terms
+
+    @staticmethod
+    def _find_hits(text_upper: str, single: set[str], spaced: Optional[re.Pattern],
+                   other: set[str]) -> list[tuple[int, str]]:
+        """
+        Find every leak term in *text_upper* (already upper-cased) with the
+        word-boundary semantics  (?<![A-Z0-9_])TERM(?![A-Z0-9_]), minus hits
+        nested inside a longer one (FQDN, its parent, and its label all end
+        in the same place).
+
+        Terms come in three shapes. Single chunks (most names) are found by
+        dictionary lookups over the set of distinct chunks; names with spaces
+        (OUs, groups) by a regex over the few values that contain a space;
+        everything else ("10.0.0.0/8") by a literal search, and only when its
+        pieces all occur. Nothing big ever scans the text itself except a
+        C-speed literal search for the terms that do occur — a single
+        alternation over ~20 000 terms runs at ~0.16 MB/s, this takes seconds
+        on 80 MB.
+        """
+        chunks = set(_RE_CHUNK.findall(text_upper))
+
+        # Single chunks (most names): the whole chunk, or an inner part.
+        matched = chunks & single
+        inner: dict[str, list[tuple[int, str]]] = {}
+        for chunk in chunks:
+            spans = [(off, span) for off, span in _inner_spans(chunk) if span in single]
+            if spans:
+                inner[chunk] = spans
+                matched.update(span for _off, span in spans)
+
+        # A name with a space can only sit inside a value that has one.
+        if spaced is not None:
+            spaced_values = "\n".join(m.group() for m in _RE_SPACED_VALUE.finditer(text_upper))
+            if spaced_values:
+                matched.update(m.group() for m in spaced.finditer(spaced_values))
+
+        # Any other shape ("10.0.0.0/8") is only worth a search when every
+        # one of its pieces occurs.
+        if other:
+            pieces = set(chunks)
+            for chunk in chunks:
+                pieces.update(span for _off, span in _inner_spans(chunk))
+            matched.update(t for t in other if all(p in pieces for p in _RE_CHUNK.findall(t)))
+
+        hits: list[tuple[int, str]] = []
+        if len(matched) <= 300:
+            for term in matched:
+                hits.extend((pos, term) for pos in _locate(text_upper, term))
+        else:
+            # A heavily leaking file: one pass over the text beats thousands
+            # of scans. The non-chunk terms are few and handled by _locate.
+            whole = matched & single
+            for m in _RE_CHUNK.finditer(text_upper):
+                chunk = m.group()
+                if chunk in whole:
+                    hits.append((m.start(), chunk))
+                elif chunk in inner:
+                    for off, span in inner[chunk]:
+                        hits.append((m.start() + off, span))
+            for term in matched - single:
+                hits.extend((pos, term) for pos in _locate(text_upper, term))
+
+        hits.sort()
+        kept, last_end = [], -1
+        for start, term in hits:
+            if start >= last_end:
+                kept.append((start, term))
+                last_end = start + len(term)
+        return kept
+
     def check_leaks(self, pairs: list[tuple[Path, Path]]) -> None:
         """
         Verify none of the original sensitive strings appear in masked output.
@@ -75,105 +278,153 @@ class Validator:
         Only genuine organization-specific identifiers are checked:
           - original domain FQDNs and their NetBIOS short names
           - original numeric SID triples
-          - original usernames, computer names, CA names
+          - original names from every bucket (users, computers, groups, ...)
 
         Default AD vocabulary (group names, container names, property names)
-        is deliberately preserved and excluded via the safelist, and matching
-        uses word boundaries to avoid substring false positives.
+        is deliberately preserved and excluded via the safelist, matching uses
+        word boundaries, and is_accepted_context() discards the places where a
+        preserved string or an ordinary word legitimately equals a name.
+
+        Every file is scanned in full: the report lists up to
+        MAX_SHOWN_PER_FILE leaked strings per file plus the real total, so a
+        leak in a late file is never hidden by leaks in an early one.
         """
-        try:
-            from safelist import DEFAULT_GROUP_NAMES
-        except ImportError:
-            DEFAULT_GROUP_NAMES = frozenset()
-
-        leak_terms: set[str] = set()
-
-        # Original domain names + NetBIOS short names
-        for original_domain in self.mapping.get("domains", {}):
-            if original_domain.startswith("__"):
-                continue
-            leak_terms.add(original_domain)
-            short = original_domain.split(".")[0]
-            if len(short) > 3:
-                leak_terms.add(short)
-
-        # Original numeric SID triples
-        for triple_key in self.mapping.get("sid_triples", {}):
-            if triple_key.startswith("__"):
-                continue
-            leak_terms.add(triple_key)
-
-        # Original org-specific names (users, computers, CAs)
-        # Exclude any that are also default AD names (shouldn't happen, but safe)
-        for bucket in ("users", "computers", "cas"):
-            for original_name in self.mapping.get(bucket, {}):
-                if len(original_name) <= 4:
-                    continue
-                if original_name.upper() in DEFAULT_GROUP_NAMES:
-                    continue
-                leak_terms.add(original_name)
-
+        leak_terms, domain_terms = self._leak_terms()
         if not leak_terms:
             self.passes.append("Leak check: no terms to check (empty mapping)")
             return
 
-        # Build ONE combined word-boundary regex, scanned once per file.
-        # Sort longest-first so the alternation prefers the most specific match.
-        sorted_terms = sorted(leak_terms, key=len, reverse=True)
-        combined = re.compile(
-            r'(?<![A-Z0-9])(' +
-            "|".join(re.escape(t.upper()) for t in sorted_terms) +
-            r')(?![A-Z0-9])'
+        preserved   = self._preserved
+        # A bare domain label ("CORP") only counts where it is used as a domain.
+        label_terms = {t for t in domain_terms
+                       if "." not in t and not _RE_TRIPLE.match(t)}
+
+        single        = {t for t in leak_terms if _RE_CHUNK.fullmatch(t)}
+        spaced_terms  = sorted((t for t in leak_terms if " " in t), key=len, reverse=True)
+        spaced_rx     = (
+            re.compile(
+                r'(?<![A-Z0-9_])(' +
+                "|".join(re.escape(t) for t in spaced_terms) +
+                r')(?![A-Z0-9_])'
+            )
+            if spaced_terms else None
         )
+        other_terms   = leak_terms - single - set(spaced_terms)
 
-        # Descriptions are now nuked entirely, so there are no safe-description
-        # contexts to preserve. Kept as an empty set for the context checker.
-        safe_desc_upper: set = set()
+        def is_accepted_context(content: str, content_upper: str,
+                                start: int, term: str) -> bool:
+            """
+            True when a matched term sits in a context that is NOT a leak:
+              - the match is a JSON key, not a value.
+              - the SPN service class, i.e. it precedes the '/' in a value
+                that has one (HTTP_SVC/host, MICROSOFT VIRTUAL SYSTEM
+                MIGRATION SERVICE/host) — service classes are preserved on
+                purpose and are not org-identifying.
+              - the whole value is a BloodHound enum that happens to equal a
+                name (ObjectType "Local" vs a domain label "LOCAL").
+              - the match is part of a preserved default name
+                (the word ACCOUNTS inside MANAGED SERVICE ACCOUNTS).
+              - a bare domain label used as an ordinary word ("local admin").
+              - an ordinary word inside human-readable text ("protocol:",
+                "Windows Server Datacenter"): collectors write AD names in
+                their own casing and the mapping stores them upper-cased, so
+                a real leak matches exactly.
+              - vendor product text (the operatingsystem field).
+            """
+            end = start + len(term)
 
-        def is_accepted_context(content_upper: str, start: int, end: int) -> bool:
-            """
-            Return True if the matched term sits in a legitimately-preserved
-            context that is NOT a leak:
-              - SPN service-class prefix: TERM immediately followed by '/'
-                (e.g. HTTP_SVC/host, MSSQL_SVC/host) — service classes are
-                preserved on purpose and are not org-identifying.
-              - Inside a safelisted Microsoft default description.
-            """
-            # SPN service-class: char right after the match is '/'
-            if end < len(content_upper) and content_upper[end] == "/":
-                return True
-            # Inside a safe description: check the surrounding quoted string
-            # Find the enclosing quotes
-            left_q  = content_upper.rfind('"', 0, start)
+            left_q  = content_upper.rfind('"', 0, start + 1)
             right_q = content_upper.find('"', end)
-            if left_q >= 0 and right_q >= 0:
-                enclosed = content_upper[left_q + 1:right_q]
-                if enclosed in safe_desc_upper:
-                    return True
-            return False
+            if left_q < 0 or right_q < 0:
+                return False
+            if content_upper[right_q + 1:right_q + 4].lstrip().startswith(":"):
+                return True                       # JSON key
+            value_upper = content_upper[left_q + 1:right_q]
+            if value_upper in SAFE_ENUM_VALUES:
+                return True
 
-        total_leaks = 0
-        for _, masked in pairs:
-            content_upper = masked.read_text().upper()
-            for m in combined.finditer(content_upper):
-                if is_accepted_context(content_upper, m.start(), m.end()):
-                    continue
-                total_leaks += 1
-                idx = m.start()
-                ctx = content_upper[max(0, idx-40):idx+len(m.group())+40]
-                self.failures.append(
-                    f"LEAK in {masked.name}: '{m.group()}' — ...{ctx.strip()}..."
+            before = _RE_SEGMENT_BEFORE.search(content_upper[left_q + 1:start]).group()
+            after  = _RE_SEGMENT_AFTER.match(content_upper[end:right_q]).group()
+            if (before + term + after).strip() in preserved:
+                return True
+
+            first_slash = value_upper.find("/")
+            if 0 <= first_slash and start - left_q - 1 <= first_slash:
+                return True                       # SPN service class
+
+            if term in label_terms:
+                used_as_domain = (
+                    value_upper == term
+                    or content_upper[end:end + 5].startswith(("\\", "@", "-S-1-"))
+                    or (start > 0 and content_upper[start - 1] in "\\@=")
                 )
-                if total_leaks > 20:
-                    self.failures.append("... (more leaks suppressed)")
-                    break
-            if total_leaks > 20:
-                break
+                if not used_as_domain:
+                    return True
+
+            if (" " in value_upper and not value_upper.startswith(("CN=", "OU=", "DC="))
+                    and content[start:end] != term):
+                return True
+            key = _RE_JSON_KEY_BEFORE.search(content_upper[max(left_q - 40, 0):left_q])
+            return bool(key and key.group(1) in _VENDOR_TEXT_KEYS)
+
+        total_leaks    = 0
+        leaking_files  = 0
+        for _, masked in pairs:
+            content       = masked.read_text()
+            content_upper = content.upper()
+            if len(content_upper) != len(content):
+                content = content_upper     # exotic case-folding: disable the case rule
+            hits = [
+                (start, term)
+                for start, term in self._find_hits(content_upper, single, spaced_rx, other_terms)
+                if not is_accepted_context(content, content_upper, start, term)
+            ]
+            if not hits:
+                continue
+            leaking_files += 1
+            total_leaks   += len(hits)
+            self.failures.append(
+                f"Leak check: {len(hits)} leaked string(s) in {masked.name}"
+            )
+            for start, term in hits[:MAX_SHOWN_PER_FILE]:
+                ctx = content_upper[max(0, start - 40):start + len(term) + 40]
+                self.failures.append(f"    LEAK '{term}' — ...{ctx.strip()}...")
+            if len(hits) > MAX_SHOWN_PER_FILE:
+                self.failures.append(
+                    f"    ... ({len(hits) - MAX_SHOWN_PER_FILE} more in {masked.name})"
+                )
 
         if total_leaks == 0:
             self.passes.append(
                 f"Leak check: no original org-specific strings found "
                 f"({len(leak_terms)} terms checked across {len(pairs)} files)"
+            )
+        else:
+            self.failures.append(
+                f"Leak check: {total_leaks} leak(s) in {leaking_files} "
+                f"of {len(pairs)} file(s)"
+            )
+
+        # The file names travel with the files. Collectors name them
+        # <timestamp>_<domain>_<type>.json and the masked copies keep that name.
+        name_single  = {t for t in domain_terms if _RE_CHUNK.fullmatch(t)}
+        name_spaced  = sorted((t for t in domain_terms if " " in t), key=len, reverse=True)
+        name_rx      = (
+            re.compile(r'(?<![A-Z0-9_])(' +
+                       "|".join(re.escape(t) for t in name_spaced) + r')(?![A-Z0-9_])')
+            if name_spaced else None
+        )
+        name_other   = domain_terms - name_single - set(name_spaced)
+        leaking_names = [
+            masked.name for _, masked in pairs
+            if self._find_hits(masked.name.upper().replace("-", "."),
+                               name_single, name_rx, name_other)
+        ]
+        if leaking_names:
+            self.warnings.append(
+                f"File names: {len(leaking_names)} masked file name(s) contain "
+                f"original domain/organisation strings (e.g. {leaking_names[0]}) "
+                f"— rename them before sharing"
             )
 
     # ------------------------------------------------------------------
